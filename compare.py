@@ -2,8 +2,8 @@
 """
 Paired comparison of two tools on SPABench from their evaluate.py reports (--report).
 
-Both reports must cover the same apps. For every ground-truth endpoint the reports record whether the tool
-found it ("hits"); the comparison is therefore paired:
+Both reports must cover the same apps and path-level units. One observation
+per path or operation prevents weighting paths by their number of methods.
 
   * McNemar exact test on discordant endpoints (found by A only vs found by B only), two-sided;
   * paired bootstrap 95% CI of the recall difference (A - B), resampling ground-truth endpoints;
@@ -23,12 +23,29 @@ import random
 import sys
 
 
+def path_hits(app):
+    units = app.get('path_hits')
+    if not units:
+        raise SystemExit('Missing path_hits. Regenerate both reports with the current evaluate.py.')
+    if any(type(hit) is not bool for hit in units.values()):
+        raise SystemExit('Expected boolean observations')
+    strict = app['path_level']['strict']
+    if (len(units), sum(units.values())) != (strict['ground_truth'], strict['tp_ground_truth']):
+        raise SystemExit('Path observations disagree with the strict recall counts')
+    return units
+
+
 def load_hits(path):
-    d = json.load(open(path, encoding='utf-8'))
+    with open(path, encoding='utf-8') as f:
+        d = json.load(f)
     hits = {}
+    apps = set()
     for a in d['apps']:
-        for eid, ok in a['hits'].items():
-            hits[(a['app'], eid)] = bool(ok)
+        if a['app'] in apps:
+            raise SystemExit('Duplicate application in report')
+        apps.add(a['app'])
+        for unit, ok in path_hits(a).items():
+            hits[(a['app'], unit)] = ok
     return d.get('tool', path), hits
 
 
@@ -49,14 +66,18 @@ def _pct(xs, q):
 
 
 def compare(hits_a, hits_b, iterations=10000, seed=0):
-    keys = sorted(set(hits_a) & set(hits_b))
+    if hits_a.keys() != hits_b.keys():
+        raise SystemExit('Cannot compare different application or ground-truth sets')
+    if iterations < 1:
+        raise SystemExit('Expected at least one bootstrap iteration')
+    keys = sorted(hits_a)
     if not keys:
         raise SystemExit('no ground-truth endpoints in common')
     a_only = sum(hits_a[k] and not hits_b[k] for k in keys)
     b_only = sum(hits_b[k] and not hits_a[k] for k in keys)
     both = sum(hits_a[k] and hits_b[k] for k in keys)
     rec = lambda h, ks: sum(h[k] for k in ks) / len(ks)
-    out = {'endpoints': len(keys), 'both': both, 'a_only': a_only, 'b_only': b_only,
+    out = {'unit': 'path_or_operation', 'endpoints': len(keys), 'both': both, 'a_only': a_only, 'b_only': b_only,
            'neither': len(keys) - both - a_only - b_only,
            'micro_recall': {'a': round(rec(hits_a, keys), 4), 'b': round(rec(hits_b, keys), 4)},
            'mcnemar_p': round(mcnemar_exact(a_only, b_only), 6)}
@@ -73,14 +94,23 @@ def compare(hits_a, hits_b, iterations=10000, seed=0):
         diffs_a.append(sum(rec(hits_a, by_app[x]) - rec(hits_b, by_app[x]) for x in pick) / len(pick))
     out['recall_diff_ci95_over_endpoints'] = [round(_pct(diffs_e, .025), 4), round(_pct(diffs_e, .975), 4)]
     out['recall_diff_ci95_over_apps'] = [round(_pct(diffs_a, .025), 4), round(_pct(diffs_a, .975), 4)]
-    out['recall_diff'] = round(out['micro_recall']['a'] - out['micro_recall']['b'], 4)
+    out['recall_diff'] = round((a_only - b_only) / len(keys), 4)
+    out['macro_recall_diff'] = round(sum(rec(hits_a, ks) - rec(hits_b, ks)
+                                         for ks in by_app.values()) / len(apps), 4)
     return out
 
 
 def merge(out_path, paths):
     merged = {'tool': None, 'apps': []}
+    names = set()
     for p in paths:
-        d = json.load(open(p, encoding='utf-8'))
+        with open(p, encoding='utf-8') as source:
+            d = json.load(source)
+        for app in d['apps']:
+            path_hits(app)
+            if app['app'] in names:
+                raise SystemExit('Duplicate application in merge')
+            names.add(app['app'])
         merged['tool'] = merged['tool'] or d.get('tool')
         merged['apps'].extend(d['apps'])
     with open(out_path, 'w', encoding='utf-8') as f:
@@ -108,7 +138,7 @@ def main(argv=None):
     print(f'  recall (micro)  A {res["micro_recall"]["a"]:.3f}   B {res["micro_recall"]["b"]:.3f}   diff {res["recall_diff"]:+.3f}')
     print(f'  recall (macro)  A {res["macro_recall"]["a"]:.3f}   B {res["macro_recall"]["b"]:.3f}')
     print(f'  discordant: A only {res["a_only"]}, B only {res["b_only"]}  ->  McNemar exact p = {res["mcnemar_p"]}')
-    print(f'  95% CI of diff: over endpoints {res["recall_diff_ci95_over_endpoints"]}, over apps {res["recall_diff_ci95_over_apps"]}')
+    print(f'  95% CIs: micro over path units {res["recall_diff_ci95_over_endpoints"]}, macro over apps {res["recall_diff_ci95_over_apps"]}')
     if args.json:
         with open(args.json, 'w', encoding='utf-8') as f:
             json.dump(res, f, indent=2)

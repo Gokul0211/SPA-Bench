@@ -48,6 +48,9 @@ class Units(unittest.TestCase):
         s = r['path_level']['strict']
         self.assertEqual((s['tp_ground_truth'], s['ground_truth']), (1, 5))
         self.assertTrue(r['hits']['EP-X-001'] and r['hits']['EP-X-002'])   # both methods of the path
+        import compare
+        self.assertEqual(sum(compare.path_hits(r).values()), 1)
+        self.assertLess(len(r['path_hits']), len(r['hits']))
 
     def test_relative_findings_resolve_against_origin(self):
         self.assertEqual(run(['/api/users'])['counts']['matched_findings'], 1)
@@ -160,7 +163,7 @@ class Loaders(unittest.TestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as f:
             json.dump({'endpoints': [{'endpoint': '/a', 'method': 'post', 'confidence_score': 70}]}, f)
         try:
-            self.assertEqual(ev.load_spabench(f.name), [{'url': '/a', 'method': 'POST', 'score': 70,
+            self.assertEqual(ev.load_spabench(f.name), [{'url': '/a', 'method': 'POST', 'method_inferred': False, 'score': 70,
                                                           'auth_required': None, 'parameters': None}])
         finally:
             os.unlink(f.name)

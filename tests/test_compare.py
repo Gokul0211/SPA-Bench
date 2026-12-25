@@ -9,6 +9,10 @@ import compare  # noqa: E402
 
 
 class Compare(unittest.TestCase):
+    def test_different_denominators_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            compare.compare({('x', '1'): True}, {('x', '1'): True, ('x', '2'): False})
+
     def test_mcnemar_exact(self):
         self.assertAlmostEqual(compare.mcnemar_exact(10, 0), 2 / 1024)
         self.assertEqual(compare.mcnemar_exact(5, 5), 1.0)

@@ -75,6 +75,7 @@ def load_spabench(path):
         if url:
             params = e.get('parameters')
             out.append({'url': url, 'method': (e.get('method') or '').upper() or None,
+                        'method_inferred': e.get('method_inferred', False),
                         'score': e.get('confidence_score', e.get('score')),
                         'auth_required': e.get('auth_required'),
                         'parameters': sorted({p if isinstance(p, str) else p.get('name') for p in params} - {None})
@@ -282,6 +283,61 @@ def prf(tp_pred, n_pred, tp_gt, n_gt):
 
 # ── core ────────────────────────────────────────────────────────────────────
 
+def explicit_operations(app, endpoint_keys):
+    """Diagnostic metrics for stated verbs and protocol operations. Never default a missing verb to GET."""
+    truth = defaultdict(list)
+    for unit, entries in app.units.items():
+        for entry in entries:
+            truth[unit, entry['method']].append(entry)
+    names = {(unit, method, p['name']) for (unit, method), entries in truth.items()
+             for entry in entries for p in entry.get('parameters') or [] if p.get('location') != 'path'}
+    seen, correct_names = set(), set()
+    auth = defaultdict(set)
+    totals = defaultdict(int)
+    hits = defaultdict(int)
+    n_names = ambiguous = stated = 0
+    def family(method):
+        return method if method in ('GRAPHQL', 'WS') else 'HTTP'
+    for rec in endpoint_keys.values():
+        stated += bool(rec['explicit'])
+        for method, obs in rec['explicit'].items():
+            group = family(method)
+            totals[group] += 1
+            n_names += len(obs['params'])
+            candidates = [(u, method) for u in rec['units'] if (u, method) in truth]
+            if len(candidates) != 1:
+                ambiguous += len(candidates) > 1
+                continue
+            op = candidates[0]
+            seen.add(op)
+            hits[group] += 1
+            correct_names.update((*op, p) for p in obs['params'] if (*op, p) in names)
+            auth[op].update(obs['auth'])
+    checked = correct = conflicts = 0
+    for op, answers in auth.items():
+        labels = {e.get('auth_required') for e in truth[op]}
+        if len(answers) > 1 or len(labels) > 1:
+            conflicts += 1
+        elif answers and None not in labels:
+            checked += 1
+            correct += answers == labels
+    by_protocol = {}
+    for group in ('HTTP', 'GRAPHQL', 'WS'):
+        reference = {op for op in truth if family(op[1]) == group}
+        by_protocol[group] = prf(hits[group], totals[group], len(reference & seen), len(reference))
+    return {
+        'by_protocol': by_protocol,
+        'predicted_paths': len(endpoint_keys), 'paths_with_stated_method': stated,
+        'ambiguous_predictions': ambiguous,
+        'auth': {'checked': checked, 'correct': correct, 'conflicts': conflicts,
+                 'accuracy': round(correct / checked, 4) if checked else None},
+        'nonpath_parameter_names': {
+            'reported': n_names, 'correct_distinct_truth_names': len(correct_names),
+            'truth': len(names), 'truth_on_found_operations': sum((u, m) in seen for u, m, _ in names),
+            'recall': round(len(correct_names) / len(names), 4) if names else None},
+    }
+
+
 def evaluate_app(app, findings, oracle=None, method_aware=False):
     """Score one app. findings: [{'url','method'}]."""
     served_assets = None
@@ -300,7 +356,7 @@ def evaluate_app(app, findings, oracle=None, method_aware=False):
         key = ('graphql', frag) if (frag and path.endswith('/graphql')) else (hc or host, template_key(path))
         rec = endpoint_keys.setdefault(key, {'units': set(), 'methods': set(), 'scope': hc is not None,
                                              'raw': f['url'], 'host': host, 'path': path, 'frag': frag,
-                                             'auth': [], 'params': None})
+                                             'auth': [], 'params': None, 'explicit': {}})
         if f.get('auth_required') is not None:
             rec['auth'].append(bool(f['auth_required']))
         if f.get('parameters') is not None:
@@ -308,6 +364,11 @@ def evaluate_app(app, findings, oracle=None, method_aware=False):
         rec['units'] |= set(app.match_units(host, path, frag))
         if f.get('method'):
             rec['methods'].add(f['method'])
+            if not f.get('method_inferred'):
+                obs = rec['explicit'].setdefault(f['method'], {'auth': set(), 'params': set()})
+                if type(f.get('auth_required')) is bool:
+                    obs['auth'].add(f['auth_required'])
+                obs['params'].update(f.get('parameters') or [])
 
     gt_units = set(app.units)
     found_units = set().union(*[r['units'] for r in endpoint_keys.values()]) if endpoint_keys else set()
@@ -401,6 +462,7 @@ def evaluate_app(app, findings, oracle=None, method_aware=False):
         'app': app.id,
         'path_level': {'strict': strict, 'lenient': lenient},
         'method_level': method_level,
+        'explicit_operations': explicit_operations(app, endpoint_keys) if method_aware else None,
         'auth_accuracy': ({'checked': auth_n, 'correct': auth_ok, 'accuracy': round(auth_ok / auth_n, 4)} if auth_n else None),
         'parameter_level': param_level,
         'counts': {
@@ -417,6 +479,8 @@ def evaluate_app(app, findings, oracle=None, method_aware=False):
         'assets': {'ground_truth': len(asset_gt), 'found': len(asset_tp),
                    'recall': round(len(asset_tp) / len(asset_gt), 4) if asset_gt else None,
                    'reported': len(asset_found), 'served': len(asset_real) if served_assets is not None else None},
+        # One observation per truth path or operation, regardless of method multiplicity.
+        'path_hits': {json.dumps(u, separators=(',', ':')): u in found_units for u in sorted(app.units)},
         'hits': {e['id']: (u in found_units) for u, es in app.units.items() for e in es},
         'missed': sorted(e['id'] for u, es in app.units.items() if u not in found_units for e in es),
         'false_positives': sorted(fps),
